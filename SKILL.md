@@ -16,6 +16,11 @@ description: >-
   Config at ~/zylos/components/wecom/config.json. Service: pm2 zylos-wecom.
 type: communication
 
+c4:
+  delivery: stdin
+c4_capabilities:
+  attachments: true
+
 lifecycle:
   npm: true
   service:
@@ -210,13 +215,9 @@ WECOM_BOT_SECRET=your_bot_secret
 
 Supported outgoing: text, markdown, image, file
 
-**Sending media:** prefix the outbound message with the C4 media convention
-(same as telegram):
-
-```
-[MEDIA:image]/absolute/path/to/picture.png
-[MEDIA:file]/absolute/path/to/report.pdf
-```
+**Sending media:** send attachments per the comm-bridge rules. WeCom sends
+the body, if present, followed by one native image or file message per
+attachment in the original order.
 
 Media is uploaded over the long connection in chunks (≤512KB × ≤100 chunks)
 and sent by `media_id`. Size caps: image 10MB, file 20MB (voice 2MB, video

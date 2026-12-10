@@ -19,12 +19,14 @@
 
 import dotenv from 'dotenv';
 import fs from 'fs';
+import http from 'node:http';
 import path from 'path';
 dotenv.config({ path: path.join(process.env.HOME, 'zylos/.env') });
 
 import { getConfig, DATA_DIR } from '../src/lib/config.js';
 import { t } from '../src/lib/i18n/cli-messages.js';
 import { parseLocaleArg, resolveLocale, stripLocaleArg } from '../src/lib/i18n/locale.js';
+import { INTERNAL_SOCKET_NAME, validAttachments } from '../src/lib/c4-attachments.js';
 
 // Parse arguments
 const rawArgs = process.argv.slice(2);
@@ -35,13 +37,34 @@ const locale = resolveLocale({
   envLocale: process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG
 });
 const args = stripLocaleArg(rawArgs);
-if (args.length < 2) {
+let packet;
+if (rawArgs.length === 0 && !process.stdin.isTTY) {
+  try {
+    packet = JSON.parse(fs.readFileSync(0, 'utf8'));
+    const id = packet?.c4_id;
+    const validId = typeof id === 'number'
+      ? Number.isSafeInteger(id) && id > 0
+      : typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n;
+    const fields = ['version', 'c4_id', 'channel', 'endpoint_id', 'session_group', 'content', 'attachments'];
+    if (packet?.version !== 1 || Object.keys(packet).some(key => !fields.includes(key)) ||
+        packet.channel !== 'wecom' || !validId ||
+        typeof packet.endpoint_id !== 'string' || !packet.endpoint_id ||
+        typeof packet.session_group !== 'string' || typeof packet.content !== 'string' ||
+        (Object.hasOwn(packet, 'attachments') && !validAttachments(packet.attachments))) {
+      throw new Error('Invalid WeCom C4 delivery packet');
+    }
+  } catch {
+    console.error(t(locale, 'send_error', { message: 'Invalid WeCom C4 delivery packet' }));
+    process.exit(1);
+  }
+} else if (args.length < 2) {
   console.error(t(locale, 'send_usage'));
   process.exit(1);
 }
 
-const rawEndpoint = args[0];
-const message = args.slice(1).join(' ');
+const rawEndpoint = packet?.endpoint_id ?? args[0];
+const message = packet?.content ?? args.slice(1).join(' ');
+const attachments = packet?.attachments;
 
 /**
  * Parse structured endpoint string.
@@ -67,7 +90,7 @@ const parsedEndpoint = parseEndpoint(rawEndpoint);
 const targetUser = parsedEndpoint.userId;
 const msgId = parsedEndpoint.msg || '';
 
-if (message.trim() === '[SKIP]') {
+if (!attachments && message.trim() === '[SKIP]') {
   if (!msgId) {
     process.exit(0);
   }
@@ -94,35 +117,43 @@ function getInternalToken() {
  * Send a request to the internal API.
  */
 async function internalSend(target, msgId, content, skip = false, media = null) {
+  return requestSend('/internal/send', {
+    target, msgId, content, skip,
+    ...(media ? { mediaPath: media.path, mediaType: media.type } : {})
+  }, 15000);
+}
+
+async function requestSend(endpoint, payload, timeoutMs) {
   const token = getInternalToken();
   if (!token) {
     throw new Error('Internal token not available — is the main process running?');
   }
 
   const port = config.internal_port || 4459;
-  const body = JSON.stringify({
-    target,
-    msgId,
-    content,
-    skip,
-    ...(media ? { mediaPath: media.path, mediaType: media.type } : {})
-  });
-
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/internal/send`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Internal-Token': token,
-      },
-      body,
-      signal: controller.signal
+    const address = DATA_DIR === '/zylos/data'
+      ? { socketPath: path.join(DATA_DIR, INTERNAL_SOCKET_NAME) }
+      : { host: '127.0.0.1', port };
+    const result = await new Promise((resolve, reject) => {
+      const request = http.request({
+        ...address, path: endpoint, method: 'POST', signal: controller.signal,
+        headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token }
+      }, async response => {
+        try {
+          response.setEncoding('utf8');
+          let content = '';
+          for await (const chunk of response) content += chunk;
+          resolve(JSON.parse(content));
+        } catch (error) {
+          reject(error);
+        }
+      });
+      request.on('error', reject);
+      request.end(JSON.stringify(payload));
     });
-
-    const result = await res.json();
     if (!result.ok) {
       throw new Error(result.error || 'Internal send returned not ok');
     }
@@ -136,31 +167,11 @@ async function internalSend(target, msgId, content, skip = false, media = null) 
  * Record outgoing message to history.
  */
 async function recordOutgoing(text) {
-  const token = getInternalToken();
-  if (!token) return;
-
-  const port = config.internal_port || 4459;
-  const body = JSON.stringify({
-    chatId: targetUser,
-    text: String(text || '').slice(0, 4000)
-  });
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    await fetch(`http://127.0.0.1:${port}/internal/record-outgoing`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Internal-Token': token,
-      },
-      body,
-      signal: controller.signal
-    });
+    await requestSend('/internal/record-outgoing', {
+      chatId: targetUser, text: String(text || '').slice(0, 4000)
+    }, 5000);
   } catch { /* non-critical */ }
-  finally {
-    clearTimeout(timer);
-  }
 }
 
 /**
@@ -179,15 +190,22 @@ function parseMediaMessage(msg) {
 
 async function send() {
   try {
-    const skip = message.trim() === '[SKIP]';
-    const media = skip ? null : parseMediaMessage(message);
-    await internalSend(targetUser, msgId, skip || media ? '' : message, skip, media);
-    if (!skip) {
-      if (media) {
-        const label = media.type === 'image' ? 'an image' : 'a file';
-        await recordOutgoing(`[sent ${label}: ${path.basename(media.path)}]`);
-      } else {
-        await recordOutgoing(message);
+    if (attachments) {
+      // Allow for the media upload handshake and worst-case chunk ACKs per file.
+      await requestSend('/internal/send-attachments', {
+        target: targetUser, msgId, content: message, attachments
+      }, (attachments.length * 22 + 2) * 60 * 1000);
+    } else {
+      const skip = message.trim() === '[SKIP]';
+      const media = skip ? null : parseMediaMessage(message);
+      await internalSend(targetUser, msgId, skip || media ? '' : message, skip, media);
+      if (!skip) {
+        if (media) {
+          const label = media.type === 'image' ? 'an image' : 'a file';
+          await recordOutgoing(`[sent ${label}: ${path.basename(media.path)}]`);
+        } else {
+          await recordOutgoing(message);
+        }
       }
     }
     console.log(t(locale, 'send_success'));

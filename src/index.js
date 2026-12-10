@@ -14,6 +14,7 @@ import dotenv from 'dotenv';
 import http from 'http';
 import crypto from 'crypto';
 import fs from 'fs';
+import net from 'node:net';
 import path from 'path';
 import WebSocket from 'ws';
 
@@ -37,6 +38,7 @@ import {
   isOwner as isConfigOwner
 } from './lib/access-notice.js';
 import { GENERIC_REJECT_REPLY, UNCERTAIN_REPLY, sendToC4, withWatchdog } from './lib/c4.js';
+import { INTERNAL_SOCKET_NAME, isStagedPath, openAttachment, validAttachments } from './lib/c4-attachments.js';
 
 // C4 receive interface path
 const C4_RECEIVE = path.join(process.env.ZYLOS_DIR || path.join(process.env.HOME, 'zylos'),
@@ -48,6 +50,7 @@ let ws = null;
 let reconnectTimer = null;
 let heartbeatTimer = null;
 let internalServer = null;
+let internalSocketServer = null;
 let reconnectDelay = 1000;
 let authenticated = false;
 let subscribeReqId = null; // Track subscribe req_id for auth response matching
@@ -1008,6 +1011,18 @@ const MEDIA_MAX_CHUNKS = 100;
 const MEDIA_SIZE_LIMITS_MB = { image: 10, voice: 2, video: 10, file: 20 };
 const MEDIA_UPLOAD_TIMEOUT_MS = 30000;
 
+function readOpenedMedia(fd, size) {
+  // Read one extra byte to notice growth without buffering an unbounded file.
+  const data = Buffer.allocUnsafe(size + 1);
+  let offset = 0;
+  while (offset < data.length) {
+    const bytes = fs.readSync(fd, data, offset, data.length - offset, null);
+    if (bytes === 0) return data.subarray(0, offset);
+    offset += bytes;
+  }
+  throw new Error('Attachment grew during upload');
+}
+
 function mediaResponseError(frame, stage) {
   if (typeof frame?.errcode === 'number' && frame.errcode !== 0) {
     return `${stage} failed: ${frame.errcode} ${frame.errmsg || ''}`.trim();
@@ -1018,21 +1033,23 @@ function mediaResponseError(frame, stage) {
   return null;
 }
 
-async function uploadMedia(filePath, type) {
-  const stat = fs.statSync(filePath);
+async function uploadMedia(filePath, type, attachment) {
+  const source = attachment?.fd ?? filePath;
+  const filename = attachment?.name ?? path.basename(filePath);
+  const stat = attachment ? fs.fstatSync(source) : fs.statSync(source);
   const limitMb = MEDIA_SIZE_LIMITS_MB[type] || MEDIA_SIZE_LIMITS_MB.file;
   if (stat.size > limitMb * 1024 * 1024) {
-    throw new Error(`${path.basename(filePath)} exceeds the ${limitMb}MB ${type} limit`);
+    throw new Error(`${filename} exceeds the ${limitMb}MB ${type} limit`);
   }
-  const data = fs.readFileSync(filePath);
+  const data = attachment ? readOpenedMedia(source, stat.size) : fs.readFileSync(source);
   const totalChunks = Math.max(1, Math.ceil(data.length / MEDIA_CHUNK_BYTES));
   if (totalChunks > MEDIA_MAX_CHUNKS) {
-    throw new Error(`${path.basename(filePath)} needs ${totalChunks} chunks (max ${MEDIA_MAX_CHUNKS})`);
+    throw new Error(`${filename} needs ${totalChunks} chunks (max ${MEDIA_MAX_CHUNKS})`);
   }
 
   const initFrame = await wsRequest('aibot_upload_media_init', {
     type,
-    filename: path.basename(filePath),
+    filename,
     total_size: data.length,
     total_chunks: totalChunks,
     md5: crypto.createHash('md5').update(data).digest('hex')
@@ -1068,15 +1085,15 @@ async function uploadMedia(filePath, type) {
  * proactive aibot_send_msg as the fallback path. No silent text fallback —
  * a failure is returned to the caller so the agent knows delivery failed.
  */
-async function sendMediaMessage(target, msgId, filePath, type) {
-  if (!fs.existsSync(filePath)) {
+async function sendMediaMessage(target, msgId, filePath, type, attachment) {
+  if (!attachment && !fs.existsSync(filePath)) {
     return { ok: false, error: `File not found: ${filePath}` };
   }
   let mediaId;
   try {
-    mediaId = await uploadMedia(filePath, type);
+    mediaId = await uploadMedia(filePath, type, attachment);
   } catch (err) {
-    console.error(`[wecom] Media upload failed for ${filePath}: ${err.message}`);
+    console.error(`[wecom] Media upload failed for ${attachment?.name ?? filePath}: ${err.message}`);
     return { ok: false, error: err.message };
   }
 
@@ -1176,6 +1193,50 @@ async function skipMessage(target, msgId) {
   void target;
   void msgId;
   return { ok: true, mode: 'skip' };
+}
+
+function recordOutgoing(chatId, text) {
+  logAndRecordHistory(chatId, {
+    msgId: `out_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    userId: 'bot',
+    userName: botDisplayName(),
+    text: String(text).slice(0, 4000),
+    timestamp: new Date().toISOString()
+  });
+}
+
+async function sendAttachmentBatch(target, msgId, content, attachments) {
+  const files = [];
+  try {
+    for (const attachment of attachments) {
+      try {
+        const maxBytes = MEDIA_SIZE_LIMITS_MB[attachment.kind] * 1024 * 1024;
+        const fd = openAttachment(attachment, DATA_DIR, maxBytes);
+        files.push({ fd, name: attachment.name, kind: attachment.kind });
+      } catch {
+        return { ok: false, error: `Attachment ${files.length + 1}/${attachments.length} (${attachment.name}) is unreadable, forbidden, or too large. Nothing sent.` };
+      }
+    }
+    let replyMsgId = msgId;
+    if (content.trim()) {
+      const result = await sendMessage(target, replyMsgId, content);
+      if (!result.ok) return { ok: false, error: `Body send failed: ${result.error}. No attachments attempted.` };
+      if (result.mode === 'proactive') replyMsgId = '';
+      recordOutgoing(target, content);
+    }
+    for (const [index, file] of files.entries()) {
+      const result = await sendMediaMessage(target, replyMsgId, null, file.kind, file);
+      if (!result.ok) {
+        return { ok: false, error: `Attachment ${index + 1}/${files.length} (${file.name}) failed: ${result.error}. ${index} attachments sent. Remaining attachments skipped.` };
+      }
+      if (result.mode.startsWith('proactive-')) replyMsgId = '';
+      const label = file.kind === 'image' ? 'an image' : 'a file';
+      recordOutgoing(target, `[sent ${label}: ${file.name}]`);
+    }
+    return { ok: true };
+  } finally {
+    for (const file of files) fs.closeSync(file.fd);
+  }
 }
 
 // ============================================================
@@ -1649,10 +1710,36 @@ function scheduleReconnect() {
 // ============================================================
 // Internal HTTP API (for send.js communication)
 // ============================================================
+function listenInternalSocket(server, socketPath) {
+  let checkedStaleSocket = false;
+  server.on('error', error => {
+    if (error.code === 'EADDRINUSE' && !checkedStaleSocket) {
+      checkedStaleSocket = true;
+      const existing = fs.lstatSync(socketPath, { throwIfNoEntry: false });
+      if (existing?.isSocket()) {
+        const probe = net.createConnection(socketPath);
+        probe.once('connect', () => probe.destroy());
+        probe.once('error', failure => {
+          if (failure.code !== 'ECONNREFUSED') return;
+          const current = fs.lstatSync(socketPath, { throwIfNoEntry: false });
+          if (current?.isSocket() && current.dev === existing.dev && current.ino === existing.ino) {
+            fs.unlinkSync(socketPath);
+            server.listen(socketPath);
+          }
+        });
+        return;
+      }
+    }
+    console.error(`[wecom] Internal send socket unavailable: ${error.code || error.message}`);
+  });
+  server.on('listening', () => fs.chmodSync(socketPath, 0o600));
+  server.listen(socketPath);
+}
+
 function startInternalServer() {
   const port = config.internal_port || 4459;
 
-  internalServer = http.createServer((req, res) => {
+  const handle = (req, res, sandbox = false) => {
     // Auth check
     if (req.headers['x-internal-token'] !== INTERNAL_SECRET) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -1660,7 +1747,7 @@ function startInternalServer() {
       return;
     }
 
-    let body = '';
+    const chunks = [];
     let bodySize = 0;
     req.on('data', chunk => {
       bodySize += chunk.length;
@@ -1672,13 +1759,13 @@ function startInternalServer() {
         req.destroy();
         return;
       }
-      body += chunk;
+      chunks.push(chunk);
     });
     req.on('end', async () => {
       if (res.headersSent) return;
       try {
-        const data = JSON.parse(body);
-        await handleInternalRequest(req.url, data, res);
+        const data = JSON.parse(Buffer.concat(chunks, bodySize).toString('utf8'));
+        await handleInternalRequest(req.url, data, res, sandbox);
       } catch (err) {
         if (!res.headersSent) {
           const status = err instanceof SyntaxError ? 400 : 500;
@@ -1693,17 +1780,38 @@ function startInternalServer() {
         }
       }
     });
-  });
+  };
 
+  internalServer = http.createServer(handle);
   internalServer.listen(port, '127.0.0.1', () => {
     console.log(`[wecom] ${localizedRuntimeMessage('runtime_internal_api', { port })}`);
   });
+  if (process.platform === 'linux') {
+    internalSocketServer = http.createServer((req, res) => handle(req, res, true));
+    listenInternalSocket(internalSocketServer, path.join(DATA_DIR, INTERNAL_SOCKET_NAME));
+  }
 }
 
-async function handleInternalRequest(url, data, res) {
+async function handleInternalRequest(url, data, res, sandbox) {
+  if (url === '/internal/send-attachments') {
+    const { target, msgId, content, attachments } = data;
+    if (typeof target !== 'string' || !target || typeof content !== 'string' ||
+        typeof msgId !== 'string' || !validAttachments(attachments) ||
+        (sandbox && attachments.some(attachment => !isStagedPath(attachment.path)))) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid WeCom attachment batch' }));
+      return;
+    }
+    const result = await sendAttachmentBatch(target, msgId, content, attachments);
+    res.writeHead(result.ok ? 200 : 500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(result));
+    return;
+  }
+
   if (url === '/internal/send') {
     const { target, msgId, content, skip, mediaPath, mediaType } = data;
-    if (!target || (!skip && !content && !mediaPath)) {
+    if (!target || (!skip && !content && !mediaPath) ||
+        (sandbox && mediaPath && !isStagedPath(mediaPath))) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Missing target or content' }));
       return;
@@ -1714,7 +1822,24 @@ async function handleInternalRequest(url, data, res) {
       result = await skipMessage(target, msgId);
     } else if (mediaPath) {
       const type = MEDIA_SIZE_LIMITS_MB[mediaType] ? mediaType : 'file';
-      result = await sendMediaMessage(target, msgId, mediaPath, type);
+      if (isStagedPath(mediaPath)) {
+        const name = path.basename(mediaPath);
+        let fd;
+        try {
+          fd = openAttachment({ path: mediaPath, name }, DATA_DIR, MEDIA_SIZE_LIMITS_MB[type] * 1024 * 1024);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Staged media is unreadable or forbidden' }));
+          return;
+        }
+        try {
+          result = await sendMediaMessage(target, msgId, null, type, { fd, name });
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        result = await sendMediaMessage(target, msgId, mediaPath, type);
+      }
     } else {
       result = await sendMessage(target, msgId, content);
     }
@@ -1729,18 +1854,12 @@ async function handleInternalRequest(url, data, res) {
       return;
     }
 
-    logAndRecordHistory(String(chatId), {
-      msgId: `out_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      userId: 'bot',
-      userName: botDisplayName(),
-      text: String(text).slice(0, 4000),
-      timestamp: new Date().toISOString()
-    });
+    recordOutgoing(String(chatId), text);
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true }));
 
-  } else if (url === '/internal/refresh-doc-mcp') {
+  } else if (!sandbox && url === '/internal/refresh-doc-mcp') {
     try {
       const refreshed = await refreshDocMcpConfig();
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1801,6 +1920,7 @@ async function shutdown() {
       console.log(`[wecom] ${localizedRuntimeMessage('runtime_internal_server_closed')}`);
     });
   }
+  internalSocketServer?.close();
 
   // Force exit after timeout
   setTimeout(() => {

@@ -11,7 +11,7 @@ import { t } from './i18n/cli-messages.js';
 import { resolveRuntimeLocale } from './i18n/runtime.js';
 
 const HOME = process.env.HOME;
-export const DATA_DIR = path.join(HOME, 'zylos/components/wecom');
+export const DATA_DIR = process.env.ZYLOS_DIR === '/zylos' ? '/zylos/data' : path.join(HOME, 'zylos/components/wecom');
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 export const ENV_PATH = path.join(HOME, 'zylos/.env');
 export const SCAN_SESSION_PATH = path.join(DATA_DIR, 'scan-session.json');

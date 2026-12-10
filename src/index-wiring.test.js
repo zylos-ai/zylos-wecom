@@ -11,6 +11,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +20,7 @@ import { WebSocketServer } from 'ws';
 
 import { GROUP_NOT_ENABLED_NOTICE, GROUP_NO_PERMISSION_NOTICE } from './lib/access-notice.js';
 import { GENERIC_REJECT_REPLY, UNCERTAIN_REPLY } from './lib/c4.js';
+import { INTERNAL_SOCKET_NAME } from './lib/c4-attachments.js';
 
 const INDEX_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'index.js');
 
@@ -178,7 +180,7 @@ process.stdout.write('{"ok":true}');
  * and answers by message text: "reject-not-stored", "reject-committed",
  * "crash", "hang" (does not exit for 20s), otherwise success.
  */
-async function startMultiSessionService(t, { journalLines = [] } = {}) {
+async function startMultiSessionService(t, { journalLines = [], handleMedia } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wecom-ms-wiring-'));
   const dataDir = path.join(home, 'zylos/components/wecom');
   const c4Dir = path.join(home, 'zylos/.claude/skills/comm-bridge/scripts');
@@ -229,6 +231,8 @@ else process.stdout.write('{"ok":true}');
       const reqId = frame.headers?.req_id;
       if (frame.cmd === 'aibot_subscribe') {
         s.send(JSON.stringify({ headers: { req_id: reqId }, errcode: 0, errmsg: 'ok' }));
+      } else if (handleMedia?.(frame, s)) {
+        return;
       } else if (frame.cmd === 'aibot_respond_msg' || frame.cmd === 'aibot_send_msg') {
         responds.push(frame);
         s.send(JSON.stringify({ cmd: frame.cmd, headers: { req_id: reqId }, body: { code: 0 } }));
@@ -254,6 +258,8 @@ else process.stdout.write('{"ok":true}');
 
   await waitFor(() => /Authenticated successfully/.test(state.output), 10000, 'authentication');
   return {
+    home,
+    dataDir,
     state,
     responds,
     send: (f) => socket.send(msgFrame(f)),
@@ -265,6 +271,124 @@ else process.stdout.write('{"ok":true}');
 }
 
 const argValue = (argv, name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
+
+test('C4 native attachments preserve order, validate host files and report partial sends', { timeout: 45000 }, async t => {
+  const frames = [];
+  const uploads = [];
+  const svc = await startMultiSessionService(t, {
+    handleMedia(frame, socket) {
+      const { cmd, body, headers } = frame;
+      const respond = (errcode, responseBody) => socket.send(JSON.stringify({
+        headers, errcode, errmsg: 'mock refusal', body: responseBody
+      }));
+      if (cmd === 'aibot_upload_media_init') {
+        uploads.push(body.filename);
+        respond(body.filename === 'fail.pdf' ? 1 : 0, { upload_id: body.filename });
+      } else if (cmd === 'aibot_upload_media_chunk') {
+        respond(0, {});
+      } else if (cmd === 'aibot_upload_media_finish') {
+        respond(0, { media_id: body.upload_id });
+      } else if (cmd === 'aibot_respond_msg' || cmd === 'aibot_send_msg') {
+        frames.push([cmd, body.msgtype]);
+        const rejectReply = cmd === 'aibot_respond_msg' && body.msgtype === 'image';
+        socket.send(JSON.stringify({ cmd, headers, body: { code: rejectReply ? 1 : 0 } }));
+      } else {
+        return false;
+      }
+      return true;
+    }
+  });
+  svc.send({ reqId: 'r-attachment', msgId: 'm-attachment', chatType: 'single', userId: 'owner1', text: 'hello' });
+  await waitFor(() => svc.c4Calls().length === 1, 5000, 'tracked reply request');
+  const stage = '1'.repeat(32);
+  const stagedDir = path.join(svc.dataDir, '.c4-outbound', stage);
+  const workspace = path.join(svc.home, 'zylos/workspace');
+  fs.mkdirSync(stagedDir, { recursive: true });
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(path.join(stagedDir, 'photo.png'), 'image fixture');
+  for (const name of ['actual.pdf', 'fail.pdf']) {
+    fs.writeFileSync(path.join(workspace, name), 'file fixture');
+  }
+  fs.symlinkSync(path.join(workspace, 'actual.pdf'), path.join(stagedDir, 'escape.pdf'));
+  const image = { kind: 'image', path: `/zylos/data/.c4-outbound/${stage}/photo.png`, name: 'photo.png' };
+  const file = name => ({ kind: 'file', path: path.join(workspace, name), name });
+  const alias = { ...file('actual.pdf'), name: 'alias.pdf' };
+  const packet = {
+    version: 1, c4_id: 1, channel: 'wecom', endpoint_id: 'owner1|type:p2p|msg:m-attachment',
+    session_group: 'origin', content: 'caption'
+  };
+  const run = (data, args = []) => new Promise(resolve => {
+    const script = path.resolve(path.dirname(INDEX_PATH), '../scripts/send.js');
+    const cli = spawn(process.execPath, [script, ...args], {
+      env: { PATH: process.env.PATH, HOME: svc.home, LANG: 'en_US.UTF-8' }
+    });
+    let stderr = '';
+    cli.stderr.on('data', chunk => { stderr += chunk; });
+    cli.on('close', code => resolve({ code, stderr }));
+    cli.stdin.end(data === undefined ? '' : JSON.stringify(data));
+  });
+  const brokenStage = { ...image, path: image.path.replace('photo.png', 'escape.pdf'), name: 'escape.pdf' };
+  const traversal = { ...image, path: image.path.replace('/.c4-outbound/', '/other/../.c4-outbound/') };
+  const wrongName = { ...image, name: 'wrong.png' };
+  for (const attachments of [[], Array(11).fill(image), [image, file('missing.pdf')], [brokenStage], [traversal], [wrongName]]) {
+    assert.equal((await run({ ...packet, attachments })).code, 1);
+    assert.deepEqual(uploads, []);
+    assert.deepEqual(frames, []);
+  }
+
+  assert.equal((await run({ ...packet, attachments: [image, alias] })).code, 0);
+  assert.deepEqual(uploads, ['photo.png', 'alias.pdf']);
+  assert.deepEqual(frames, [
+    ['aibot_respond_msg', 'markdown'], ['aibot_respond_msg', 'image'],
+    ['aibot_send_msg', 'image'], ['aibot_send_msg', 'file']
+  ]);
+
+  frames.length = 0;
+  assert.equal((await run({ ...packet, content: '', attachments: [alias, alias] })).code, 0);
+  assert.deepEqual(frames, [['aibot_respond_msg', 'file'], ['aibot_respond_msg', 'file']]);
+
+  frames.length = 0;
+  uploads.length = 0;
+  const partial = await run({ ...packet, content: '', attachments: [alias, file('fail.pdf'), image] });
+  assert.equal(partial.code, 1);
+  assert.match(partial.stderr, /Attachment 2\/3 .*1 attachments sent/);
+  assert.deepEqual(uploads, ['alias.pdf', 'fail.pdf']);
+  assert.deepEqual(frames, [['aibot_respond_msg', 'file']]);
+
+  assert.equal((await run({ ...packet, content: 'stdin text' })).code, 0);
+  assert.equal((await run(undefined, [packet.endpoint_id, 'argv text'])).code, 0);
+  assert.equal((await run(undefined, [packet.endpoint_id, `[MEDIA:image]${image.path}`])).code, 0);
+  const historyDir = path.join(svc.dataDir, 'history');
+  const outgoing = fs.readdirSync(historyDir).flatMap(fileName => readC4Calls(path.join(historyDir, fileName)))
+    .filter(entry => entry.userId === 'bot').map(entry => entry.text);
+  assert.deepEqual(outgoing, [
+    'caption', '[sent an image: photo.png]', '[sent a file: alias.pdf]',
+    '[sent a file: alias.pdf]', '[sent a file: alias.pdf]', '[sent a file: alias.pdf]',
+    'stdin text', 'argv text', '[sent an image: photo.png]'
+  ]);
+
+  if (process.platform === 'linux') {
+    const socketPath = path.join(svc.dataDir, INTERNAL_SOCKET_NAME);
+    const token = fs.readFileSync(path.join(svc.dataDir, '.internal-token'), 'utf8').trim();
+    const socketSend = (attachments, internalToken = token) => new Promise((resolve, reject) => {
+      const request = http.request({
+        socketPath, path: '/internal/send-attachments', method: 'POST',
+        headers: { 'X-Internal-Token': internalToken }
+      }, async response => {
+        response.resume();
+        response.once('end', () => resolve(response.statusCode));
+      });
+      request.once('error', reject);
+      request.end(JSON.stringify({ target: 'owner1', msgId: '', content: '', attachments }));
+    });
+    frames.length = 0;
+    assert.equal(await socketSend([image], 'bad-token'), 403);
+    assert.equal(await socketSend([alias]), 400);
+    assert.deepEqual(frames, []);
+    assert.equal(await socketSend([image]), 200);
+    assert.deepEqual(frames, [['aibot_send_msg', 'image']]);
+  }
+});
 
 test('multi-session Core: groups per chat, rejections notify the user once, nothing is resent', { timeout: 30000 }, async (t) => {
   const svc = await startMultiSessionService(t);
